@@ -406,6 +406,7 @@ class DraftQuantizationParameters(ParameterGroup):
         default_label="checkpoint precision",
         help="prepare a separate quantized vocabulary head for learned draft proposals;"
              " target verification retains its precision",
+        help_extra=lambda g, _: g.draft_head_help_extra,
     )
     draft_body_quantization: str | None = param(
         None,
@@ -429,6 +430,7 @@ class DraftQuantizationParameters(ParameterGroup):
         help="prepare the draft Markov transition projection in a quantized format",
     )
     draft_head_choices: tuple[str, ...] = ()
+    draft_head_help_extra: str | None = None
     draft_body_choices: tuple[str, ...] = ()
     draft_body_methods: tuple[str, ...] = ("dflash2", "dfly2")
     markov_head_choices: tuple[str, ...] = ()
