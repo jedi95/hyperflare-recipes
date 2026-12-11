@@ -311,6 +311,7 @@ def test_contiguous_shard_reconstruction_and_deinterleave():
 
 def test_quarter_mlp_prefill_threshold():
     assert stack.QUARTER_MLP_PREFILL_TOKENS == 10240
+    assert stack.QUARTER_MLP_ROCE_MAX_HALF_TOKENS == 8192
     for tok in (10240, 12288, 14336, 16384):
         assert tok >= stack.QUARTER_MLP_PREFILL_TOKENS
         assert tok % (4 * 128 * 4) == 0
@@ -947,3 +948,284 @@ def test_forward_pipelined_row_shard_mla_matches_real_finish_select_shards_signa
     )
     assert out == ("out_a", "out_b") and pend is None
     assert len(bound_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("sequence", "contiguous_shards"),
+    [
+        pytest.param(
+            # Matches CP=1 + --row-shard-prefill --row-shard-attention on RoCE:
+            # row-sharded KDA -> row-sharded KDA -> head-parallel MLA -> row-sharded KDA.
+            [
+                ("linear_attention", True),
+                ("linear_attention", True),
+                ("indexed_attention", False),
+                ("linear_attention", True),
+            ],
+            True,
+            id="kda-head-parallel-mla-kda",
+        ),
+        pytest.param(
+            # Symmetric case: head-parallel KDA prefetching a row-sharded MLA layer
+            # with pre-allocated split o_buffers carried from start_input_all to start_phase2b.
+            [
+                ("linear_attention", False),
+                ("indexed_attention", True),
+                ("linear_attention", False),
+            ],
+            False,
+            id="head-parallel-kda-rs-mla",
+        ),
+    ],
+)
+def test_call_pipelined_prefetches_weights_across_head_parallel_transition(sequence, contiguous_shards):
+    from hyperflare_recipes.recipes.glm53.decoder import PreparedGlmLayer
+
+    tokens = 16
+    half = tokens // 2
+    world = 2
+    rows = half // world
+    hidden = 8
+
+    class _StubAsync:
+        def __init__(self, name, *, gather_to_half=True):
+            self.name = name
+            self.gather_to_half = gather_to_half
+            self.start_deps = []
+
+        def start(self, src, tok, *, dependencies=(), addend=None):
+            del tok, addend
+            self.start_deps.append(tuple(dependencies))
+            if self.gather_to_half:
+                out = torch.cat([src, src], dim=0)
+            else:
+                out = src[:rows].clone()
+            return (src, out)
+
+        def finish(self, pending, dep):
+            del dep
+            return pending[-1]
+
+    class _StubWeightGather:
+        def __init__(self):
+            self.events = []
+
+        def gather_sync(self, layer_index, *, channel_token=None):
+            assert channel_token is not None
+            self.events.append(("gather_sync", layer_index))
+            return SimpleNamespace(layer_index=layer_index, o_proj=f"o_{layer_index}")
+
+        def start_input_all(self, layer_index, dependencies, *, channel_token=None):
+            assert channel_token is not None and len(dependencies) >= 1
+            self.events.append(("start_input_all", layer_index))
+            buf = torch.full((1,), float(layer_index))
+            # Populate o_buffers when target is indexed_attention to exercise split-o dependency threading.
+            o_bufs = (torch.full((1,), float(layer_index + 100)),) if sequence[layer_index][0] == "indexed_attention" else ()
+            return SimpleNamespace(layer_index=layer_index, buffers=(buf,), o_buffers=o_bufs, has_o=False)
+
+        def start_phase2b(self, pending2a, dependencies, *, channel_token=None):
+            assert channel_token is not None and len(dependencies) >= 1
+            self.events.append(("start_phase2b", pending2a.layer_index))
+            return SimpleNamespace(
+                layer_index=pending2a.layer_index,
+                buffers=pending2a.buffers,
+                o_buffers=(*pending2a.o_buffers, torch.full((1,), float(pending2a.layer_index + 200))),
+                has_o=True,
+            )
+
+        def finish_input(self, pending, dependencies=()):
+            assert len(dependencies) >= 1
+            self.events.append(("finish_input", pending.layer_index))
+            return SimpleNamespace(layer_index=pending.layer_index, o_proj=None)
+
+        def attach_o(self, weights, pending, dependencies=()):
+            assert pending is not None and pending.has_o
+            assert weights.layer_index == pending.layer_index
+            self.events.append(("attach_o", pending.layer_index))
+            return SimpleNamespace(layer_index=weights.layer_index, o_proj=f"o_{pending.layer_index}")
+
+    observed_rs = []
+
+    class _RowShardLayer:
+        def __init__(self, idx, block_type, *, has_carry, is_last):
+            self.idx = idx
+            self.module = SimpleNamespace(block_type=block_type)
+            self.row_shard_kda = block_type == "linear_attention"
+            self.row_shard_mla = block_type == "indexed_attention"
+            self.has_carry = has_carry
+            self.is_last = is_last
+
+        def forward_pipelined(self, incoming, metadata, *, pending_mlp_b=None, attn_weights=None,
+                              weight_gather=None, next_layer_index=None, pending_cur_o=None,
+                              channel_token=None, **kwargs):
+            del metadata, kwargs
+            assert attn_weights is not None, f"layer {self.idx} received None attn_weights"
+            assert attn_weights.layer_index == self.idx, (
+                f"layer {self.idx} received stale weights from layer {attn_weights.layer_index}"
+            )
+            if self.idx > 0:
+                assert pending_cur_o is not None and pending_cur_o.layer_index == self.idx
+                attn_weights = weight_gather.attach_o(attn_weights, pending_cur_o, dependencies=(incoming[0],))
+            assert attn_weights.o_proj == f"o_{self.idx}"
+            observed_rs.append((self.idx, attn_weights.layer_index, attn_weights.o_proj, next_layer_index))
+
+            if self.has_carry:
+                mlp_a, ra, pa, ca, rb, pb, cb = incoming
+                prev_cr, p_prev_b = pending_mlp_b
+                mlp_b = prev_cr.finish(p_prev_b, mlp_a)
+                out_a, out_b = mlp_a, mlp_b
+            else:
+                src_a, src_b = incoming
+                out_a = src_a[:, 0, :]
+                out_b = src_b[:, 0, :]
+
+            p_next = None
+            if next_layer_index is not None:
+                p2a = weight_gather.start_input_all(next_layer_index, [out_a], channel_token=channel_token)
+                p_next = weight_gather.start_phase2b(p2a, [out_b], channel_token=channel_token)
+
+            if self.is_last:
+                return (out_a[:, None, :].expand(-1, 4, -1).contiguous(),
+                        out_b[:, None, :].expand(-1, 4, -1).contiguous()), None, p_next
+            carry = (out_a, out_a, out_a, out_b, out_b, out_b)
+            cr = _StubAsync(f"layer{self.idx}.mlp_reduce_b", gather_to_half=False)
+            pend = cr.start(torch.cat([out_b, out_b], dim=0), channel_token)
+            return (out_a, *carry), (cr, pend), p_next
+
+    def _make_head_parallel_layer(idx, block_type, *, has_carry, is_last):
+        layer = object.__new__(PreparedGlmLayer)
+        layer.module = SimpleNamespace(block_type=block_type)
+        layer.row_shard_kda = False
+        layer.row_shard_mla = False
+        layer.has_carry = has_carry
+        layer.mlp_quarters = False
+        layer.contiguous_shards = contiguous_shards
+        layer.half_tokens = half
+        layer.shard_tokens = rows
+        if has_carry:
+            layer.attention_hc = lambda mlp, r, p, c: (r, p, c, mlp)
+        else:
+            layer.attention_hc = lambda src: (src[:, 0, :], src[:, 0, :], src[:, 0, :], src[:, 0, :])
+        layer.mlp_hc = lambda att, r, p, c: (r, p, c, att)
+        layer.attention = (
+            (lambda x, meta, records=None: x.clone())
+            if block_type == "linear_attention"
+            else (lambda x, meta: x.clone())
+        )
+        layer.mlp = lambda x: x.clone()
+        layer.mlp_reduce_a = SimpleNamespace(fused_addend=False)
+        layer.cr_attention_gather_a = _StubAsync(f"l{idx}.ag_a", gather_to_half=True)
+        layer.cr_attention_gather_b = _StubAsync(f"l{idx}.ag_b", gather_to_half=True)
+        layer.attention_gather_b = SimpleNamespace()
+        layer._sync_gather = lambda op, src, tok, dependencies=(): torch.cat([src, src], dim=0)
+        layer.cr_attention_reduce_a = _StubAsync(f"l{idx}.ar_a", gather_to_half=False)
+        layer.cr_attention_reduce_b = _StubAsync(f"l{idx}.ar_b", gather_to_half=False)
+        layer.cr_mlp_gather_a = _StubAsync(f"l{idx}.mg_a", gather_to_half=True)
+        layer.cr_mlp_gather_b = _StubAsync(f"l{idx}.mg_b", gather_to_half=True)
+        layer.cr_mlp_reduce_a = _StubAsync(f"l{idx}.mr_a", gather_to_half=False)
+        layer.cr_mlp_reduce_b = _StubAsync(f"l{idx}.mr_b", gather_to_half=False)
+        layer.post = (
+            (lambda mlp, r, p, c: mlp[:, None, :].expand(-1, 4, -1).contiguous())
+            if is_last else None
+        )
+        return layer
+
+    layers = []
+    for idx, (block_type, is_rs) in enumerate(sequence):
+        is_last = idx == len(sequence) - 1
+        if is_rs:
+            layers.append(_RowShardLayer(idx, block_type, has_carry=idx > 0, is_last=is_last))
+        else:
+            layers.append(_make_head_parallel_layer(idx, block_type, has_carry=idx > 0, is_last=is_last))
+
+    wg = _StubWeightGather()
+    decoder = object.__new__(stack.PreparedDecoder)
+    decoder.device = torch.device("cpu")
+    decoder.layers = layers
+    decoder.weight_gather = wg
+    decoder.mlp_quarters = False
+    decoder.half_tokens = half
+    decoder.shard_rows_a = torch.arange(0, rows)
+    decoder.shard_rows_b = torch.arange(rows, 2 * rows) if contiguous_shards else torch.arange(half, half + rows)
+    decoder.need_final_norm = False
+
+    recurrent = DeltaMetadata.allocate(1, torch.device("cpu"))
+    recurrent.num_seqs.fill_(1)
+    recurrent.num_tokens.fill_(tokens)
+    recurrent.query_start_loc[1] = tokens
+    indexed = SimpleNamespace(positions=torch.arange(tokens, dtype=torch.int64))
+    metadata = SimpleNamespace(recurrent=recurrent, indexed=indexed)
+    embedded = torch.randn((tokens, hidden), dtype=torch.bfloat16)
+
+    out = decoder._call_pipelined(SimpleNamespace(), embedded, metadata)
+    assert out == (None, None, None, None)
+
+    rs_indices = [idx for idx, (_, is_rs) in enumerate(sequence) if is_rs]
+    assert [row[0] for row in observed_rs] == rs_indices
+    assert [row[1] for row in observed_rs] == rs_indices
+    assert [row[2] for row in observed_rs] == [f"o_{i}" for i in rs_indices]
+
+    # Verify the head-parallel layer that precedes a row-sharded layer prefetched its weights
+    # and threaded p_w2a buffers/o_buffers into cr_mlp_gather_a dependencies.
+    for idx, (_, is_rs) in enumerate(sequence):
+        if not is_rs and idx + 1 < len(sequence) and sequence[idx + 1][1]:
+            hp_layer = layers[idx]
+            assert ("start_input_all", idx + 1) in wg.events
+            assert ("start_phase2b", idx + 1) in wg.events
+            assert len(hp_layer.cr_mlp_gather_a.start_deps) == 1
+            deps = hp_layer.cr_mlp_gather_a.start_deps[0]
+            # att_b + p_w2a.buffers (+ p_w2a.o_buffers when target is MLA)
+            expected_min_deps = 3 if sequence[idx + 1][0] == "indexed_attention" else 2
+            assert len(deps) >= expected_min_deps
+
+
+def test_call_pipelined_fails_closed_instead_of_reusing_stale_weights():
+    tokens = 16
+    half = tokens // 2
+    rows = half // 2
+
+    class _StubWeightGather:
+        def gather_sync(self, layer_index, *, channel_token=None):
+            del channel_token
+            return SimpleNamespace(layer_index=layer_index, o_proj=f"o_{layer_index}")
+
+    class _RsLayer:
+        def __init__(self, idx):
+            self.idx = idx
+            self.module = SimpleNamespace(block_type="linear_attention")
+            self.row_shard_kda = True
+            self.row_shard_mla = False
+
+        def forward_pipelined(self, incoming, metadata, *, attn_weights=None, **kwargs):
+            del metadata, kwargs
+            assert attn_weights is not None and attn_weights.layer_index == self.idx
+            return incoming, None, None
+
+    class _BrokenTwoTupleLayer:
+        module = SimpleNamespace(block_type="indexed_attention")
+        row_shard_kda = False
+        row_shard_mla = False
+
+        def forward_pipelined(self, incoming, metadata, **kwargs):
+            del metadata, kwargs
+            return incoming, None
+
+    decoder = object.__new__(stack.PreparedDecoder)
+    decoder.device = torch.device("cpu")
+    decoder.layers = [_RsLayer(0), _BrokenTwoTupleLayer(), _RsLayer(2)]
+    decoder.weight_gather = _StubWeightGather()
+    decoder.mlp_quarters = False
+    decoder.half_tokens = half
+    decoder.shard_rows_a = torch.arange(0, rows)
+    decoder.shard_rows_b = torch.arange(rows, 2 * rows)
+    decoder.need_final_norm = False
+
+    recurrent = DeltaMetadata.allocate(1, torch.device("cpu"))
+    recurrent.num_seqs.fill_(1)
+    recurrent.num_tokens.fill_(tokens)
+    recurrent.query_start_loc[1] = tokens
+    metadata = SimpleNamespace(recurrent=recurrent, indexed=SimpleNamespace(positions=torch.arange(tokens)))
+    embedded = torch.randn((tokens, 8), dtype=torch.bfloat16)
+
+    with pytest.raises(RuntimeError, match="missing prefetched attention weights for row-sharded pipelined layer 2"):
+        decoder._call_pipelined(SimpleNamespace(), embedded, metadata)

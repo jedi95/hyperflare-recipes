@@ -44,6 +44,7 @@ from .weights import ModelWeights, MoEWeights
 DMA_PREFILL_TOKENS = 1024
 PIPELINED_PREFILL_TOKENS = 2048
 PIPELINED_PREFILL_TOKENS_ROCE = 8192
+QUARTER_MLP_ROCE_MAX_HALF_TOKENS = 8192
 ROW_SHARD_ATTENTION_MIN_TOKENS = 4096
 ROW_SHARD_ATTENTION_MIN_TOKENS_PCIE = 12288
 ROW_SHARD_ATTENTION_MIN_TOKENS_ROCE_BF16 = 8192
@@ -191,7 +192,7 @@ def _quarter_mlp_allowed(runtime, tokens: int, world_size: int) -> bool:
     return (
         tokens >= QUARTER_MLP_PREFILL_TOKENS
         and tokens % (4 * 128 * world_size) == 0
-        and not (_roce(runtime) and tokens // 2 <= 8192)
+        and not (_roce(runtime) and tokens // 2 <= QUARTER_MLP_ROCE_MAX_HALF_TOKENS)
     )
 
 
@@ -736,11 +737,16 @@ class PreparedDecoder:
         for index, layer in enumerate(self.layers):
             layer_records = None if records is None or index not in records.layers else records.layer(index)
             indexed = layer.module.block_type == "indexed_attention"
+            layer_needs_w = getattr(layer, "row_shard_kda", False) or getattr(layer, "row_shard_mla", False)
             cur_pending_o = None
             if pending_weights is not None:
                 cur_weights = self.weight_gather.finish_input(pending_weights, dependencies=(incoming[0],))
                 cur_pending_o = pending_weights
                 pending_weights = None
+            if self.weight_gather is not None and layer_needs_w and cur_weights is None:
+                raise RuntimeError(
+                    f"missing prefetched attention weights for row-sharded pipelined layer {index}"
+                )
             next_idx = (
                 index + 1
                 if (self.weight_gather is not None and index + 1 < n_layers
@@ -756,16 +762,18 @@ class PreparedDecoder:
                 pos_b=pos_b if indexed else None,
                 pending_mlp_b=pending_mlp_b,
                 records=layer_records,
-                attn_weights=cur_weights if (getattr(layer, "row_shard_kda", False) or getattr(layer, "row_shard_mla", False)) else None,
+                attn_weights=cur_weights if layer_needs_w else None,
                 weight_gather=self.weight_gather,
                 next_layer_index=next_idx,
                 pending_cur_o=cur_pending_o,
                 channel_token=channel_token,
             )
+            cur_weights = None
             if len(result) == 3:
                 incoming, pending_mlp_b, pending_weights = result
             else:
                 incoming, pending_mlp_b = result
+                pending_weights = None
         order_barrier(incoming[0], [channel_token])
         if not self.need_final_norm:
             return None, None, None, records

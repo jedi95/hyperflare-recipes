@@ -2688,12 +2688,11 @@ class AsyncOrderedCollective:
             return (source, output)
         if addend is not None:
             _validate_reduce_scatter_addend(source, addend)
-        if addend is not None and (self.op.single or getattr(self.op, "fused_addend", False)):
-            deps = [source, addend, *dependencies]
-            dma_reduce_addend_enqueue(source, addend, output, channel_token, deps, self.op.handle,
-                                      self.stream_handle, self.handoff_ev.handle, self.done_ev.handle)
-            return (source, addend, output)
-        if addend is not None:
+            if self.op.single or getattr(self.op, "fused_addend", False):
+                deps = [source, addend, *dependencies]
+                dma_reduce_addend_enqueue(source, addend, output, channel_token, deps, self.op.handle,
+                                          self.stream_handle, self.handoff_ev.handle, self.done_ev.handle)
+                return (source, addend, output)
             source = source + addend
         deps = [source, *dependencies]
         dma_reduce_enqueue(source, output, channel_token, deps, self.op.handle,

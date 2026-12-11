@@ -735,14 +735,22 @@ class PreparedGlmLayer:
         mres_a, mpost_a, mcomb_a, ffn_a_sh = self.mlp_hc(att_a, res_a, post_a, comb_a)
         att_b = self.cr_attention_reduce_b.finish(p_rs_b, ffn_a_sh)
 
-        p_ffn_a = self.cr_mlp_gather_a.start(ffn_a_sh, channel_token, dependencies=(att_b,))
+        p_w2a = (
+            weight_gather.start_input_all(next_layer_index, [att_b], channel_token=channel_token)
+            if weight_gather is not None and next_layer_index is not None else None
+        )
+        if p_w2a is not None:
+            order_barrier(att_b, [channel_token])
+
+        ffn_deps = (att_b, *p_w2a.buffers, *p_w2a.o_buffers) if p_w2a is not None else (att_b,)
+        p_ffn_a = self.cr_mlp_gather_a.start(ffn_a_sh, channel_token, dependencies=ffn_deps)
         mres_b, mpost_b, mcomb_b, ffn_b_sh = self.mlp_hc(att_b, res_b, post_b, comb_b)
         ffn_a = self.cr_mlp_gather_a.finish(p_ffn_a, ffn_b_sh)
 
-        out, pend_b, _ = self._finish_pipelined_ffn(
+        out, pend_b, pending_next_w = self._finish_pipelined_ffn(
             ffn_a, ffn_b_sh, (mres_a, mpost_a, mcomb_a), (mres_b, mpost_b, mcomb_b),
-            channel_token=channel_token)
-        return out, pend_b
+            weight_gather=weight_gather, p_w2a=p_w2a, channel_token=channel_token)
+        return (out, pend_b, pending_next_w) if weight_gather is not None else (out, pend_b)
 
     def _forward_pipelined_row_shard_kda(self, incoming, metadata, *, pending_mlp_b,
                                          attn_weights=None, weight_gather=None, next_layer_index=None,
