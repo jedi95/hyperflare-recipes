@@ -432,6 +432,7 @@ def test_glm53_serial_layer_wires_moe_addend_through_reduce_scatter(
     ("case", "expect_fused"),
     [
         ("ring_rs_unfused", False),
+        ("ring_rs_fused", True),
         ("ring_rs_kwonly_operation", False),
         ("ring_rs_legacy_sig", False),
         ("ring_rs_below_threshold", True),
@@ -441,6 +442,9 @@ def test_roce_reduce_scatter_addend_capability_gating(patched_roce, case, expect
     declared, _ = patched_roce
     runtime = _roce_runtime(world=2, supports_addend=True)
     if case == "ring_rs_unfused":
+        runtime._uses_ring_rs_ag = lambda nbytes, operation="ring_rs": operation == "ring_rs" and nbytes >= 1024
+    elif case == "ring_rs_fused":
+        runtime.supports_ring_rs_addend = True
         runtime._uses_ring_rs_ag = lambda nbytes, operation="ring_rs": operation == "ring_rs" and nbytes >= 1024
     elif case == "ring_rs_kwonly_operation":
         def _kwonly_uses_ring_rs(nbytes, *, operation="ring_rs"):
@@ -479,10 +483,11 @@ def test_roce_reduce_scatter_addend_capability_gating(patched_roce, case, expect
         (2, False, False, False, (4096, 4096), True),
         # 3-node open ring: fused scatter-gather
         (3, False, True, False, (3072, 4096), True),
-        # 4-node closed ring: below 4 MiB threshold uses fused scatter-gather; >= 4 MiB uses unfused ring_rs
+        # 4-node closed ring: below 4 MiB threshold uses fused scatter-gather;
+        # at/above 4 MiB uses fused ring_rs iff the live runtime advertises supports_ring_rs_addend.
         (4, True, False, True, (256, 4096), True),
-        (4, True, False, True, (1024, 4096), False),
-        (4, True, False, True, (4096, 4096), False),
+        (4, True, False, True, (1024, 4096), None),
+        (4, True, False, True, (4096, 4096), None),
     ],
 )
 def test_roce_supports_reduce_scatter_addend_matches_live_b12x_contract(
@@ -500,9 +505,10 @@ def test_roce_supports_reduce_scatter_addend_matches_live_b12x_contract(
     runtime._ring_ag_min_bytes = 4 << 20
 
     source = torch.empty(shape, dtype=torch.bfloat16)
+    expected = bool(getattr(runtime, "supports_ring_rs_addend", False)) if expect_fused is None else expect_fused
     assert collectives._accepts_keyword(RoceOneshotAllReduce.reduce_scatter, "addend") is True
     assert collectives._accepts_keyword(roce_prep._PreparedRoce.reduce_scatter, "addend") is True
-    assert collectives._roce_supports_reduce_scatter_addend(runtime, source) is expect_fused
+    assert collectives._roce_supports_reduce_scatter_addend(runtime, source) is expected
 
 
 def test_reduce_scatter_addend_defensive_guards(patched_roce):

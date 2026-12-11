@@ -388,6 +388,35 @@ def test_roce_serial_row_shard_eligibility_and_reconstruction(monkeypatch):
     assert all(not layer.pipelined and layer.gathered_input is not None for layer in decoder.layers)
 
 
+def test_roce_pipelined_row_shard_eligibility_8k_and_16k(monkeypatch):
+    class FakeRoceRuntime:
+        def __init__(self, *, pipe_bytes=128 << 20):
+            self.world_size = 4
+            self.pipe_bytes = pipe_bytes
+            self.rank = 0
+            self.should_reduce_scatter = lambda source: True
+            self.should_gather_shards = lambda source: True
+
+    monkeypatch.setattr(stack, "_roce", lambda rt: isinstance(rt, FakeRoceRuntime))
+    monkeypatch.setattr(stack, "row_shard_surfaces", lambda rt: isinstance(rt, FakeRoceRuntime))
+    monkeypatch.setattr(stack.PreparedReduceScatter, "fits",
+                        staticmethod(lambda rt, src, dst: isinstance(rt, FakeRoceRuntime)))
+    monkeypatch.setattr(stack.PreparedGatherShards, "fits",
+                        staticmethod(lambda rt, src, dst: isinstance(rt, FakeRoceRuntime)))
+
+    class DummyGather(stack.PreparedGatherShards):
+        def __init__(self, source, destination, *, runtime, name, **kwargs):
+            self.name = name
+
+    monkeypatch.setattr(stack, "PreparedGatherShards", DummyGather)
+    for tokens in (8192, 16384):
+        decoder = prepare(monkeypatch, tokens, FakeRoceRuntime(), workspace=FakeArena(overlap=True))
+        assert decoder.pipelined
+        assert decoder.half_tokens == tokens // 2
+        assert not decoder.mlp_quarters
+        assert all(layer.pipelined for layer in decoder.layers)
+
+
 def test_tp2_roce_and_dma_row_shard_eligibility(monkeypatch):
     class FakeRoceTP2:
         def __init__(self):
