@@ -227,8 +227,9 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         # SM103 runs routed experts through trtllm-gen with NVFP4 activations at every size.
         expert_activation="a4" if any(gpu.capability == (10, 3) for gpu in plan.gpus) else "a16",
         # Expanded scales take 2 x 288 x 4096 x 2048 / 16 bytes per routed layer over the ranks: about
-        # 4.9 GB per rank at TP4 and 9.7 GB at TP2. On SM121 (GB10), inline CSF scales avoid both the
-        # 4.9 GB footprint and extra decode scale reads (faster across speculative decode shapes).
+        # 4.9 GB per rank at TP4 and 9.7 GB at TP2. On SM121 (GB10), keeping inline CSF scales avoids
+        # the 4.9 GB footprint and speeds up higher-concurrency decode (C>=8), trading ~1 ms at 1x4/2x4
+        # and ~1-2% prefill throughput.
         expand_expert_scales=(
             (plan.world_size >= 4 and not any(gpu.capability == (12, 1) for gpu in plan.gpus))
             or plan.parameters.tiered_moe_offload.uses_shared_extents
