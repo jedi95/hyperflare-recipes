@@ -50,6 +50,17 @@ QUARTER_MLP_PREFILL_TOKENS = 10240
 
 
 
+def _allocate_row_shard_mla_scratch(tokens, shard_rows, blocks, device, *, context, shared_slab):
+    """Allocate row-sharded MLA declaration scratch for CP=1 or DCP."""
+    return MLAScratch.allocate_row_shard(
+        tokens, shard_rows, blocks, device,
+        context_ranks=1 if context is None else context.shards.world,
+        remote=False if context is None else context.remote,
+        gather_context=context is not None,
+        shared_slab=shared_slab if context is not None else None,
+    )
+
+
 @dataclass(frozen=True)
 class RowShardExchangeScratch:
     """Shared declaration examples reused across row-owned KDA/MLA layers and prefill capacities."""
@@ -84,12 +95,8 @@ class RowShardExchangeScratch:
             return torch.zeros(shape, dtype=dtype, device=device)
         mla_scratch = None
         if blocks > 0 and (context is None or context.records is not None):
-            mla_scratch = MLAScratch.allocate_row_shard(
-                max_prefill_tokens, mla_rows, blocks, device,
-                context_ranks=1 if context is None else context.shards.world,
-                remote=False if context is None else context.remote,
-                gather_context=context is not None,
-                shared_slab=shared_slab if context is not None else None)
+            mla_scratch = _allocate_row_shard_mla_scratch(
+                max_prefill_tokens, mla_rows, blocks, device, context=context, shared_slab=shared_slab)
         w = shard.world_size
         sinit_shape = row_shard_sinit_shape(w)
         halo_shape = row_shard_halo_shape(w)
@@ -397,12 +404,8 @@ class PreparedDecoder:
                 if ex is not None and ex.mla_scratch is not None:
                     mla_sc = ex.mla_scratch.rows_row_shard(self.tokens, attn_rows)
                 else:
-                    mla_sc = MLAScratch.allocate_row_shard(
-                        self.tokens, attn_rows, self.blocks, self.device,
-                        context_ranks=1 if context is None else context.shards.world,
-                        remote=False if context is None else context.remote,
-                        gather_context=context is not None,
-                        shared_slab=scratch.mla.slab if context is not None else None)
+                    mla_sc = _allocate_row_shard_mla_scratch(
+                        self.tokens, attn_rows, self.blocks, self.device, context=context, shared_slab=scratch.mla.slab)
             kda_sc = kda_rank = kda_eye = kda_pool = kda_conv = None
             if use_kda:
                 kda_sc = ex.kda_scratch.rows(kda_rows)

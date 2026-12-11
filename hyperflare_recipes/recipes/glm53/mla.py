@@ -631,13 +631,7 @@ class PreparedGlmMLA:
             if context is None:
                 # CP=1 row-owned prefill attends directly to the rank's replicated local paged cache
                 # with all 64 heads on this rank's owned query rows (promoting b12x sparse MLA to mg_n_hg=2).
-                rs_caps = sparse_mla.Caps(
-                    device=source.device, num_q_heads=64, max_q_rows=rs_s, max_width=2051,
-                    softmax_scale=module.scaling, max_batch=rs_s,
-                    max_kv_rows=max(state.cache.shape[0], 4 * (max_cache_pages or 0)) * 64,
-                    kv_dtype=torch.uint8, head_dim=512, v_head_dim=512, page_size=64,
-                    model_type=sparse_mla.ModelType.GLM_NEXT, cache_record_bytes=528, mode="extend",
-                )
+                rs_caps = replace(caps, num_q_heads=64, max_q_rows=rs_s, max_batch=rs_s, mode="extend")
                 self.attention = PreparedSparseMLA(
                     scratch.absorbed_query[:rs_s], state.cache,
                     scratch.index.physical[:rs_s], scratch.visible[:rs_s],
@@ -649,10 +643,10 @@ class PreparedGlmMLA:
             # directly on this rank's owned query rows (promoting b12x sparse MLA to mg_n_hg=2).
             from .dcp import PreparedContextGather
 
-            slab_caps = sparse_mla.Caps(device=source.device, num_q_heads=64, max_q_rows=rs_s, max_width=2051,
-                softmax_scale=module.scaling, max_batch=rs_s, max_kv_rows=scratch.slab.shape[0],
-                kv_dtype=torch.uint8, head_dim=512, v_head_dim=512, page_size=64,
-                model_type=sparse_mla.ModelType.GLM_NEXT, cache_record_bytes=528, mode="extend")
+            slab_caps = replace(
+                caps, num_q_heads=64, max_q_rows=rs_s, max_batch=rs_s,
+                max_kv_rows=scratch.slab.shape[0], mode="extend", return_lse=False, lse_scale="base2",
+            )
             if scratch.slab.shape[0] != metadata.block_table.shape[1] * context.shards.page_tokens:
                 raise ValueError("GLM prefill slab must hold every position of the prepared context")
             self.context_gather = PreparedContextGather(state, scratch, context, session=session, name=name)
@@ -954,7 +948,7 @@ class PreparedGlmMLA:
         self.writer(latent_all, metadata.token_slots)
         self.indexer.update_cache(norm_key_all, gate_all, metadata)
         if self.context is None:
-            return self.indexer.cache, metadata.positions[:1]
+            return self.indexer.cache, None
         end = (metadata.positions.max() + 1).clamp_min(0).reshape(1)
         global_index_cache = self.indexer.gather_pools(metadata.block_table[0], end)
         return global_index_cache, end

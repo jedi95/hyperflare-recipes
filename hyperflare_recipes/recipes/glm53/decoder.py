@@ -385,6 +385,12 @@ class PreparedGlmLayer:
                             pipelined, runtime_weights):
         if row_shard_buffers is None:
             raise ValueError("row-sharded MLA requires shared RowShardExchangeScratch buffers")
+        if (row_shard_buffers.cache_sh.shape[0] < shard_rows
+                or row_shard_buffers.cache_full.shape[0] < full_tokens):
+            raise ValueError(
+                f"RowShardExchangeScratch cache capacity ({row_shard_buffers.cache_sh.shape[0]}, "
+                f"{row_shard_buffers.cache_full.shape[0]}) is smaller than required ({shard_rows}, {full_tokens})"
+            )
         cache_sh = row_shard_buffers.cache_sh[:shard_rows]
         cache_full = row_shard_buffers.cache_full[:full_tokens]
         if pipelined:
@@ -963,11 +969,11 @@ class PreparedGlmLayer:
             idxq_a, win_a, pos_a, idxq_b, win_b, pos_b, global_index_cache, dependencies=(absorbed_b,))
         if p_sel is not None:
             order_barrier(end, [absorbed_b, p_sel.outputs[3]])
-        else:
+        elif end is not None:
             order_barrier(end, [global_index_cache])
         slab = self.attention.gather_slab(metadata, end)
         (phys_a, sel_a), (phys_b, sel_b) = self.attention.finish_select_shards(
-            p_sel, idxq_a, win_a, pos_a, idxq_b, win_b, pos_b, global_index_cache, slab)
+            p_sel, idxq_a, win_a, pos_a, idxq_b, win_b, pos_b, global_index_cache, slab, metadata=metadata)
 
         if weight_gather is not None and pending_cur_o is not None:
             attn_weights = weight_gather.attach_o(attn_weights, pending_cur_o, dependencies=(phys_b, slab))

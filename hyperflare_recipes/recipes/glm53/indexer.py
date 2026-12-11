@@ -193,8 +193,9 @@ class PreparedGlmIndexer:
             raise ValueError("GLM indexing requires 32 heads, 128 channels, C4 pools and 2048 history tokens")
         if mode not in ("decode", "prefill") or (mode == "prefill" and metadata.state_slots.numel() != 1):
             raise ValueError("GLM index prefill requires one request")
+        self.row_shard_dcp = self.row_shard and context is not None
         expected_table_cols = (metadata.block_table.shape[1] * context.shards.world
-                               if (self.row_shard and context is not None) else metadata.block_table.shape[1])
+                               if self.row_shard_dcp else metadata.block_table.shape[1])
         if (scratch.query.shape != (rows, 4096)
                 or (not self.row_shard and metadata.positions.shape != (rows,))
                 or expected_table_cols != scratch.page_table.shape[1]
@@ -233,7 +234,7 @@ class PreparedGlmIndexer:
         ))
         self.pool_gather = None
         self.global_page_table = None
-        if self.row_shard and context is not None:
+        if self.row_shard_dcp:
             from .dcp import PreparedPoolGather
 
             self.pool_gather = PreparedPoolGather(state, scratch.pool_records, scratch.pool_counts,
@@ -274,7 +275,7 @@ class PreparedGlmIndexer:
                 name=f"{name}.candidates{start}") for start, end in context.slices(rows))
         # SM103 prefill and row-sharded DCP prefill attend over a global slab, so they select global positions.
         self.logical = (
-            (self.row_shard and context is not None)
+            self.row_shard_dcp
             or (context is None and mode == "prefill" and sm103.is_sm103(source.device))
         )
         expand_positions = metadata.positions[:rows] if self.row_shard else metadata.positions
@@ -296,7 +297,7 @@ class PreparedGlmIndexer:
         """Address the state's current index cache; plans bound its page count from above."""
         cache = self.state.cache
         self.cache = cache
-        if not (getattr(self, "row_shard", False) and self.context is not None):
+        if not getattr(self, "row_shard_dcp", False):
             for selector in self.selectors:
                 selector.rebind_cache(cache.view(cache.shape[0], -1))
         if not self.logical:
@@ -421,6 +422,8 @@ class PreparedGlmIndexer:
         physical = torch.empty((rows, 2051), dtype=torch.int32, device=device)
         selected_lengths = torch.empty(rows, dtype=torch.int32, device=device)
         if self.context is None:
+            # Prefill requires a single request (checked at __init__), so all entries of
+            # metadata.requests are 0 and the [:rows] prefix matches every owned shard row.
             sparse_mla.expand_pooled_topk_to_physical_slots(
                 pools, positions_sh, metadata.requests[:rows],
                 metadata.block_table, physical, selected_lengths,
@@ -434,6 +437,8 @@ class PreparedGlmIndexer:
     def select_shard_into(self, idx_query_sh, weights_sh, pool_lengths_sh, positions_sh, global_cache,
                           query_fp8, query_scales, pools, physical, selected_lengths, scratches):
         """Run C4 selection on the active stream into caller-owned buffers (zero internal allocations)."""
+        if self.context is None:
+            raise ValueError("select_shard_into is supported only for context-parallel (DCP) row-sharded selection")
         from .dcp import expand_tokens
 
         rows = idx_query_sh.shape[0]
