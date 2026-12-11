@@ -186,6 +186,15 @@ def _prefill_shard_rows(enabled, mode, shard, runtime, scratch):
     return persistent_copy(torch.arange(first, last, device=scratch.embedding.device))
 
 
+def _quarter_mlp_allowed(runtime, tokens: int, world_size: int) -> bool:
+    """Whether quarter-MLP pipelining is eligible for this runtime and chunk size."""
+    return (
+        tokens >= QUARTER_MLP_PREFILL_TOKENS
+        and tokens % (4 * 128 * world_size) == 0
+        and not (_roce(runtime) and tokens // 2 <= 8192)
+    )
+
+
 def _prefill_pipelined(enabled, mode, shard, runtime, workspace, scratch, *, quarter_mlp_eligible=False):
     tokens = scratch.embedding.shape[0]
     is_roce = _roce(runtime)
@@ -354,8 +363,7 @@ class PreparedDecoder:
             and context is not None and context.records is not None
             and any(m.block_type == "indexed_attention" for m in language.layers)
             and any(m.block_type == "linear_attention" for m in language.layers)
-            and self.tokens >= QUARTER_MLP_PREFILL_TOKENS
-            and self.tokens % (4 * 128 * weights.shard.world_size) == 0
+            and _quarter_mlp_allowed(runtime, self.tokens, weights.shard.world_size)
             and scoring is None and self.sample_rows == 1
             and boundary_runtime is not None
             and (not self.full_feedback or sharded_feedback)
@@ -421,9 +429,7 @@ class PreparedDecoder:
             self.contiguous_shards = bool(use_row_shard_kda)
             self.mlp_quarters = (
                 use_row_shard_mla and use_row_shard_kda
-                and self.tokens >= QUARTER_MLP_PREFILL_TOKENS
-                and self.tokens % (4 * 128 * weights.shard.world_size) == 0
-                and not (_roce(runtime) and half <= 8192)
+                and _quarter_mlp_allowed(runtime, self.tokens, weights.shard.world_size)
             )
             if self.contiguous_shards:
                 base = weights.shard.rank * (rows * 2)

@@ -747,3 +747,203 @@ def test_kda_split_mxfp8_zero_copy_segment_and_stride_contract(monkeypatch):
     }
     assert bf16_op.zero_copy_segment is True
     assert bf16_op.segment_projected_width == 24768
+
+
+def test_roce_quarter_mlp_eligibility_matches_mlp_quarters_when_pipe_fits_quarter_only(monkeypatch):
+    class FakeRoceRuntime:
+        def __init__(self, *, pipe_bytes):
+            self.world_size = 4
+            self.pipe_bytes = pipe_bytes
+            self.rank = 0
+            self.should_reduce_scatter = lambda source: source.numel() * source.element_size() <= self.pipe_bytes
+            self.should_gather_shards = lambda source: source.numel() * source.element_size() * self.world_size <= self.pipe_bytes
+
+    def _fits_rs(rt, src, dst):
+        del dst
+        return isinstance(rt, FakeRoceRuntime) and src.numel() * src.element_size() <= rt.pipe_bytes
+
+    def _fits_ag(rt, src, dst):
+        return isinstance(rt, FakeRoceRuntime) and dst.numel() * dst.element_size() <= rt.pipe_bytes
+
+    monkeypatch.setattr(stack, "_roce", lambda rt: isinstance(rt, FakeRoceRuntime))
+    monkeypatch.setattr(stack, "row_shard_surfaces", lambda rt: isinstance(rt, FakeRoceRuntime))
+    monkeypatch.setattr(stack.PreparedReduceScatter, "fits", staticmethod(_fits_rs))
+    monkeypatch.setattr(stack.PreparedGatherShards, "fits", staticmethod(_fits_ag))
+    monkeypatch.setattr(stack, "_row_shard_capacity_bytes", lambda rt: rt.pipe_bytes)
+    monkeypatch.setattr(stack, "MLAScratch", SimpleNamespace(
+        allocate_row_shard=lambda *args, **kwargs: SimpleNamespace(rows_row_shard=lambda *a: None),
+    ))
+    monkeypatch.setattr(stack, "RowShardExchangeScratch", SimpleNamespace(
+        allocate=lambda *args, **kwargs: SimpleNamespace(
+            scan_sh=torch.zeros((1, 1), dtype=torch.bfloat16),
+            scan_full=torch.zeros((4, 1), dtype=torch.bfloat16),
+            mla_scratch=None,
+            kda_scratch=SimpleNamespace(rows=lambda n: None),
+            kda_rank_index=None,
+            kda_segment_eye=None,
+            kda_segment_pool=None,
+            kda_local_conv=None,
+        ),
+    ))
+
+    class DummyGather(stack.PreparedGatherShards):
+        def __init__(self, source, destination, *, runtime, name, **kwargs):
+            self.name = name
+
+    monkeypatch.setattr(stack, "PreparedGatherShards", DummyGather)
+    monkeypatch.setattr(stack, "ScratchArena", FakeArena)
+    monkeypatch.setattr(stack, "PreparedEmbedding", lambda *a, **kw: lambda **k: k["token_ids"][:, None].clone())
+    monkeypatch.setattr(stack, "PreparedVocabularyProjection", lambda *a, **kw: lambda h: h)
+    monkeypatch.setattr(stack, "PreparedGlmLayer", lambda *a, **kw: SimpleNamespace(
+        pipelined=kw.get("pipelined", False), attention=None, mlp_hc=None, mlp=None,
+    ))
+    monkeypatch.setattr(stack, "AttentionWeightGatherer", lambda *a, **kw: SimpleNamespace(
+        layer_is_gathered=lambda i: False,
+        layer_replicated=lambda i: None,
+        register_parallel=lambda *a, **kw: None,
+    ))
+    monkeypatch.setattr(stack, "full_mla_template", lambda *a, **kw: {})
+    monkeypatch.setattr(stack, "full_kda_template", lambda *a, **kw: {})
+
+    def _build_decoder(tokens, pipe_bytes):
+        full = torch.empty((tokens, 4096), dtype=torch.bfloat16)
+        hc = MHCScratch.allocate(tokens, 4096, "cpu")
+        branch = SimpleNamespace(
+            output=torch.empty_like(full),
+            index=SimpleNamespace(page_table=torch.empty(1, 1)),
+            slab=torch.empty((0, 528), dtype=torch.uint8),
+            rows=lambda n: SimpleNamespace(output=full[:n]),
+        )
+        scratch = stack.DecoderScratch(
+            embedding=full, residual=torch.empty_like(hc.residual),
+            selected_residual=hc.residual[:1], hidden=full[:1], local_logits=None, logits=None,
+            attention_hc=hc, mlp_hc=MHCScratch.allocate(tokens, 4096, "cpu"), kda=branch, mla=branch,
+            dense=branch, moe=branch, attention_output=torch.empty_like(full), mlp_output=torch.empty_like(full),
+        )
+        layers = [SimpleNamespace(block_type="indexed_attention")] + [SimpleNamespace(block_type="linear_attention")] * 44
+        language = SimpleNamespace(
+            layers=layers, embed_tokens=SimpleNamespace(weight=None),
+            hc_head=lambda v: v[:, :, 0], norm=SimpleNamespace(weight=None, variance_epsilon=1e-6),
+        )
+        weights = SimpleNamespace(
+            tree=SimpleNamespace(model=SimpleNamespace(language_model=language)),
+            layers=[SimpleNamespace(attention={"input_proj": object()}, mlp=None, residual=None)] * 45,
+            head=None, shard=TensorParallelShard(0, 4),
+            replicated_attention={i: SimpleNamespace() for i in range(45)},
+        )
+        recurrent = DeltaMetadata.allocate(1, torch.device("cpu"))
+        recurrent.num_seqs.fill_(1)
+        recurrent.num_tokens.fill_(tokens)
+        recurrent.query_start_loc[1] = tokens
+        metadata = SimpleNamespace(
+            token_ids=torch.arange(tokens), sample_indices=torch.zeros(1, dtype=torch.int64),
+            recurrent=recurrent, indexed=None,
+        )
+        context = SimpleNamespace(records=object(), remote=True, shards=SimpleNamespace(world=4))
+        rt = FakeRoceRuntime(pipe_bytes=pipe_bytes)
+        return stack.PreparedDecoder(
+            weights, scratch, SimpleNamespace(layers=[None] * 45), metadata,
+            mode="prefill", runtime=rt, vocabulary_runtime=None, coordinator=None, session=None,
+            workspace=FakeArena(overlap=True), name="text", context=context,
+            row_shard_prefill=True, row_shard_attention=True, boundary_runtime=rt,
+        )
+
+    # 16384 with 32 MiB pipe_bytes fits quarter (4096) but not half (8192); because RoCE keeps
+    # half <= 8192 out of quarter-MLP, quarter_mlp_eligible must also be False so pipelining
+    # falls back cleanly rather than enabling pipelined=True with mlp_quarters=False.
+    dec_16k = _build_decoder(16384, 32 << 20)
+    assert not dec_16k.pipelined
+    assert not dec_16k.mlp_quarters
+
+    dec_12k = _build_decoder(12288, 24 << 20)
+    assert not dec_12k.pipelined
+    assert not dec_12k.mlp_quarters
+
+    # 32768 (half=16384 > 8192) with 64 MiB pipe_bytes fits quarter (8192 = 64 MiB) and enables quarter-MLP.
+    dec_32k = _build_decoder(32768, 64 << 20)
+    assert dec_32k.pipelined
+    assert dec_32k.mlp_quarters
+
+
+def test_forward_pipelined_row_shard_mla_matches_real_finish_select_shards_signature():
+    import inspect
+    from hyperflare_recipes.recipes.glm53.decoder import PreparedGlmLayer
+    from hyperflare_recipes.recipes.glm53.mla import PreparedGlmMLA
+
+    real_sig = inspect.signature(PreparedGlmMLA.finish_select_shards)
+    bound_calls = []
+
+    class _RealSigMLA:
+        def project_shard(self, src, *, weights=None):
+            n = src.shape[0]
+            return (
+                torch.zeros((n, 1536), dtype=torch.bfloat16),
+                torch.zeros((n, 32, 128), dtype=torch.bfloat16),
+                torch.zeros((n, 32), dtype=torch.bfloat16),
+                torch.zeros((n, 768), dtype=torch.bfloat16),
+            )
+
+        def prepare_query_shard(self, qres, *, weights=None):
+            return torch.zeros((qres.shape[0], 64, 512), dtype=torch.bfloat16)
+
+        def start_query_shard(self, *args, **kwargs):
+            return None
+
+        def finish_query_shard(self, pending, qres, dep, *, weights=None):
+            return torch.zeros((qres.shape[0], 64, 512), dtype=torch.bfloat16)
+
+        def write_and_gather_pools(self, cache_all, metadata):
+            return torch.zeros((4, 64, 132), dtype=torch.uint8), torch.tensor([8], dtype=torch.int64)
+
+        def start_select_shards(self, *args, **kwargs):
+            return None
+
+        def gather_slab(self, metadata, end):
+            return torch.zeros((8, 528), dtype=torch.uint8)
+
+        def finish_select_shards(self, *args, **kwargs):
+            # Enforce exact runtime compatibility with PreparedGlmMLA.finish_select_shards.
+            bound = real_sig.bind(self, *args, **kwargs)
+            bound_calls.append(bound.arguments)
+            n = bound.arguments["pos_a"].shape[0]
+            return (
+                (torch.zeros((n, 2051), dtype=torch.int32), torch.zeros(n, dtype=torch.int32)),
+                (torch.zeros((n, 2051), dtype=torch.int32), torch.zeros(n, dtype=torch.int32)),
+            )
+
+        def attend_prepared_shard(self, absorbed, phys, sel, pos, slab, *, weights=None):
+            return torch.zeros((absorbed.shape[0], 4096), dtype=torch.bfloat16)
+
+    class _StubAsync:
+        def start(self, src, tok, *, dependencies=(), addend=None):
+            return (src, torch.cat([src, src], dim=0))
+
+        def finish(self, pending, dep):
+            return pending[-1]
+
+    layer = object.__new__(PreparedGlmLayer)
+    layer.attention = _RealSigMLA()
+    layer.attention_hc = lambda x: (x, x, x, x)
+    layer.mlp_hc = lambda att, *c: (att, att, att, att)
+    layer.cr_cache_gather_a = _StubAsync()
+    layer.cache_gather_b = SimpleNamespace()
+    layer._sync_gather = lambda op, src, tok, dependencies=(): torch.cat([src, src], dim=0)
+    layer.cr_mlp_gather_a = _StubAsync()
+    layer.has_carry = False
+    layer.mlp_quarters = False
+    layer.contiguous_shards = False
+    layer.half_tokens = 4
+    layer.shard_tokens = 2
+    layer._finish_pipelined_ffn = lambda *args, **kwargs: (("out_a", "out_b"), None, None)
+
+    src_a = torch.zeros((2, 4096), dtype=torch.bfloat16)
+    src_b = torch.zeros((2, 4096), dtype=torch.bfloat16)
+    pos_a = torch.arange(2, dtype=torch.int64)
+    pos_b = torch.arange(2, 4, dtype=torch.int64)
+    meta = SimpleNamespace(positions=torch.arange(4, dtype=torch.int64))
+    out, pend = layer._forward_pipelined_row_shard_mla(
+        (src_a, src_b), meta, pos_a=pos_a, pos_b=pos_b,
+        pending_mlp_b=None, channel_token=torch.zeros(1, dtype=torch.int32),
+    )
+    assert out == ("out_a", "out_b") and pend is None
+    assert len(bound_calls) == 1

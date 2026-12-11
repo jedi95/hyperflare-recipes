@@ -304,6 +304,16 @@ def _roce_supports_reduce_scatter_addend(runtime, source) -> bool:
     return True
 
 
+def _validate_reduce_scatter_addend(source: torch.Tensor, addend: torch.Tensor) -> None:
+    if (
+        addend.shape != source.shape
+        or addend.dtype != source.dtype
+        or addend.device != source.device
+        or not addend.is_contiguous()
+    ):
+        raise ValueError("reduce-scatter addend must be contiguous and match source shape, dtype, and device")
+
+
 def _roce_plan(runtime, coordinator, surface):
     """One fixed RoCEnante plan; every operation's geometry is validated by the runtime at launch."""
     from ignition.components import roce
@@ -940,13 +950,8 @@ class PreparedReduceScatter:
         return self
 
     def __call__(self, source, output=None, *, addend=None, dependencies=()):
-        if addend is not None and (
-            addend.shape != source.shape
-            or addend.dtype != source.dtype
-            or addend.device != source.device
-            or not addend.is_contiguous()
-        ):
-            raise ValueError("reduce-scatter addend must be contiguous and match source shape, dtype, and device")
+        if addend is not None:
+            _validate_reduce_scatter_addend(source, addend)
         if output is None:
             output = self.output
         if output is None:
@@ -2675,10 +2680,14 @@ class AsyncOrderedCollective:
             shape, stride, dtype = self.op.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         if self.kind == "gather":
+            if addend is not None:
+                raise ValueError("AsyncOrderedCollective gather does not accept an addend")
             deps = [source, *dependencies]
             dma_gather_enqueue(source, output, channel_token, deps, 0, -1, self.op.handle,
                                self.stream_handle, self.handoff_ev.handle, self.done_ev.handle, 0)
             return (source, output)
+        if addend is not None:
+            _validate_reduce_scatter_addend(source, addend)
         if addend is not None and (self.op.single or getattr(self.op, "fused_addend", False)):
             deps = [source, addend, *dependencies]
             dma_reduce_addend_enqueue(source, addend, output, channel_token, deps, self.op.handle,
@@ -2692,10 +2701,11 @@ class AsyncOrderedCollective:
         return (source, output)
 
     def finish(self, pending, dependency):
+        extra = list(dependency) if isinstance(dependency, (tuple, list)) else [dependency]
         if len(pending) == 3:
             source, addend, output = pending
-            stream_event_wait([output], [source, addend, dependency], self.done_ev.handle)
+            stream_event_wait([output], [source, addend, *extra], self.done_ev.handle)
             return output
         source, output = pending
-        stream_event_wait([output], [source, dependency], self.done_ev.handle)
+        stream_event_wait([output], [source, *extra], self.done_ev.handle)
         return output
