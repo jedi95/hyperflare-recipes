@@ -43,6 +43,7 @@ from .weights import ModelWeights, MoEWeights
 
 DMA_PREFILL_TOKENS = 1024
 PIPELINED_PREFILL_TOKENS = 2048
+PIPELINED_PREFILL_TOKENS_ROCE = 8192
 ROW_SHARD_ATTENTION_MIN_TOKENS = 4096
 ROW_SHARD_ATTENTION_MIN_TOKENS_PCIE = 12288
 ROW_SHARD_ATTENTION_MIN_TOKENS_ROCE_BF16 = 8192
@@ -187,8 +188,11 @@ def _prefill_shard_rows(enabled, mode, shard, runtime, scratch):
 
 def _prefill_pipelined(enabled, mode, shard, runtime, workspace, scratch, *, quarter_mlp_eligible=False):
     tokens = scratch.embedding.shape[0]
-    if (not enabled or mode != "prefill" or shard.world_size not in (2, 4) or tokens < PIPELINED_PREFILL_TOKENS
-            or tokens % (2 * 128 * shard.world_size) or not isinstance(runtime, pcie.DmaAllReduce)
+    is_roce = _roce(runtime)
+    min_tokens = PIPELINED_PREFILL_TOKENS_ROCE if is_roce else PIPELINED_PREFILL_TOKENS
+    if (not enabled or mode != "prefill" or shard.world_size not in (2, 4) or tokens < min_tokens
+            or tokens % (2 * 128 * shard.world_size)
+            or not (isinstance(runtime, pcie.DmaAllReduce) or is_roce)
             or not row_shard_surfaces(runtime)
             or not isinstance(workspace, ScratchArena) or not workspace.overlap):
         return False
@@ -419,6 +423,7 @@ class PreparedDecoder:
                 use_row_shard_mla and use_row_shard_kda
                 and self.tokens >= QUARTER_MLP_PREFILL_TOKENS
                 and self.tokens % (4 * 128 * weights.shard.world_size) == 0
+                and not (_roce(runtime) and half <= 8192)
             )
             if self.contiguous_shards:
                 base = weights.shard.rank * (rows * 2)
