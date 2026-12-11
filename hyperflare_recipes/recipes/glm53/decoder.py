@@ -296,15 +296,15 @@ class PreparedGlmLayer:
             self.mlp = PreparedMLP(mlp_buf, mlp_weights, scratch.mlp.gate_up,
                 scratch.mlp.intermediate, scratch.mlp.output, session=session, name=f"{name}.mlp",
                 workspace=workspace, swiglu_limit=module.mlp.swiglu_limit)
-        mlp_reduce_kwargs = {"has_addend": True} if isinstance(self.mlp, PreparedGlmMoe) else {}
         if self.mlp_quarters:
             self.mlp_reduce_q = tuple(
                 PreparedReduceScatter(scratch.mlp.output, scratch.mlp_output,
-                                      name=f"{name}.mlp_scatter.{q}", **mlp_reduce_kwargs, **collective)
+                                      name=f"{name}.mlp_scatter.{q}", **collective)
                 for q in range(4)
             )
             self.mlp_reduce_a = self.mlp_reduce_b = None
         else:
+            mlp_reduce_kwargs = {"has_addend": True} if isinstance(self.mlp, PreparedGlmMoe) else {}
             self.mlp_reduce_a = PreparedReduceScatter(scratch.mlp.output, scratch.mlp_output,
                 name=f"{name}.mlp_scatter.0", **mlp_reduce_kwargs, **collective)
             self.mlp_reduce_b = PreparedReduceScatter(scratch.mlp.output, scratch.mlp_output,
@@ -1120,10 +1120,10 @@ class PreparedGlmLayer:
         p_ffn_b = self.cr_mlp_gather_b.start(ffn_b_sh, channel_token, dependencies=(ffn_a,))
         if fuse_addend:
             routed_a, shared_a = self.mlp(ffn_a, combine_output=False)
-            ffn_b = self.cr_mlp_gather_b.finish(p_ffn_b, routed_a)
+            ffn_b = self.cr_mlp_gather_b.finish(p_ffn_b, (routed_a, shared_a))
             p_mlp_a = self.cr_mlp_reduce_a.start(routed_a, channel_token, dependencies=(ffn_b,), addend=shared_a)
             routed_b, shared_b = self.mlp(ffn_b, combine_output=False)
-            mlp_a = self.cr_mlp_reduce_a.finish(p_mlp_a, routed_b)
+            mlp_a = self.cr_mlp_reduce_a.finish(p_mlp_a, (routed_b, shared_b))
             p_mlp_b = self.cr_mlp_reduce_b.start(routed_b, channel_token, dependencies=(mlp_a,), addend=shared_b)
             phase2b_deps = [routed_b, shared_b, mlp_a]
         else:
