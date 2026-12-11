@@ -611,7 +611,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         row_shard_exchange = (RowShardExchangeScratch.allocate(
                                   config.prefill_chunk_size, shard, device,
                                   blocks=blocks, context=context, shared_slab=prefill_storage.mla.slab,
-                                  single_segment=remote)
+                                  single_segment=bool(coordinator is not None and coordinator.spans_hosts))
                               if config.row_shard_attention and shard.world_size > 1 else None)
         shared_kda_templates: dict[object, dict[str, object]] = {}
         shared_mla_templates: dict[object, dict[str, object]] = {}

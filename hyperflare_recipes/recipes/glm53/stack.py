@@ -83,11 +83,13 @@ class RowShardExchangeScratch:
         def zeros(*shape, dtype=torch.bfloat16):
             return torch.zeros(shape, dtype=dtype, device=device)
         mla_scratch = None
-        if blocks > 0 and context is not None and context.records is not None:
+        if blocks > 0 and (context is None or context.records is not None):
             mla_scratch = MLAScratch.allocate_row_shard(
                 max_prefill_tokens, mla_rows, blocks, device,
-                context_ranks=context.shards.world, remote=context.remote,
-                gather_context=True, shared_slab=shared_slab)
+                context_ranks=1 if context is None else context.shards.world,
+                remote=False if context is None else context.remote,
+                gather_context=context is not None,
+                shared_slab=shared_slab if context is not None else None)
         w = shard.world_size
         sinit_shape = row_shard_sinit_shape(w)
         halo_shape = row_shard_halo_shape(w)
@@ -347,7 +349,7 @@ class PreparedDecoder:
         )
         quarter_mlp_eligible = (
             attn_eligible
-            and context is not None and context.records is not None
+            and (context is None or context.records is not None)
             and any(m.block_type == "indexed_attention" for m in language.layers)
             and any(m.block_type == "linear_attention" for m in language.layers)
             and self.tokens >= QUARTER_MLP_PREFILL_TOKENS
@@ -378,7 +380,7 @@ class PreparedDecoder:
         def _prepare_row_shard_attn(attn_rows: int, kda_rows: int, *, single_segment: bool):
             use_mla = (
                 attn_eligible
-                and context is not None and context.records is not None
+                and (context is None or context.records is not None)
                 and any(m.block_type == "indexed_attention" for m in language.layers)
             )
             ex = row_shard_exchange
@@ -397,8 +399,10 @@ class PreparedDecoder:
                 else:
                     mla_sc = MLAScratch.allocate_row_shard(
                         self.tokens, attn_rows, self.blocks, self.device,
-                        context_ranks=context.shards.world, remote=context.remote, gather_context=True,
-                        shared_slab=scratch.mla.slab)
+                        context_ranks=1 if context is None else context.shards.world,
+                        remote=False if context is None else context.remote,
+                        gather_context=context is not None,
+                        shared_slab=scratch.mla.slab if context is not None else None)
             kda_sc = kda_rank = kda_eye = kda_pool = kda_conv = None
             if use_kda:
                 kda_sc = ex.kda_scratch.rows(kda_rows)
